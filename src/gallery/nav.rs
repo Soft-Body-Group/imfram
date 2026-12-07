@@ -45,6 +45,9 @@ pub struct PathBar {
     stepping: bool,
     /// Tab completions being cycled, and which one is in the field.
     completion: Option<(Vec<String>, usize)>,
+    /// Where the list of matches was drawn last frame: a press on it takes
+    /// the field's focus, and the list must outlive that to be clicked.
+    matches_rect: Option<egui::Rect>,
     /// Shown dimmed in the empty field.
     pub hint: String,
 }
@@ -131,13 +134,34 @@ impl PathBar {
             }
             let id = ui.make_persistent_id("imfram.pathbar");
             let focused = ui.memory(|m| m.has_focus(id));
-            // Tab completes (as a terminal does) instead of moving focus.
-            if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab)) {
-                self.complete();
+            // Tab completes (as a terminal does) instead of moving focus;
+            // shift+Tab steps back through the matches.
+            if focused {
+                let (fwd, back) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::SHIFT, Key::Tab)));
+                if (fwd && self.complete(true)) | (back && self.complete(false)) {
+                    // The text grew under the cursor: put the caret at its
+                    // end, so typing carries on from the completion.
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(self.edit.chars().count());
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    st.store(ui.ctx(), id);
+                }
             }
             let w = (ui.available_width() - 40.0).max(80.0);
             let r = ui.add(egui::TextEdit::singleline(&mut self.edit).id(id).hint_text(self.hint.as_str()).desired_width(w).font(egui::TextStyle::Monospace).lock_focus(true));
             if r.changed() {
+                self.completion = None;
+            }
+            // Several matches: list them under the field, the one in it lit.
+            // A click goes straight there.
+            let on_list = self.matches_rect.is_some_and(|m| ui.ctx().pointer_latest_pos().is_some_and(|p| m.contains(p)));
+            self.matches_rect = None;
+            if r.has_focus() || on_list {
+                if let Some(p) = self.matches_popup(ui, r.rect) {
+                    ev.go = Some(p);
+                    self.completion = None;
+                }
+            } else {
                 self.completion = None;
             }
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -156,23 +180,75 @@ impl PathBar {
         ev
     }
 
-    /// Tab: complete to what the candidates share, or (again) cycle them.
-    fn complete(&mut self) {
+    /// Tab: complete to what the candidates share, or (again) cycle them,
+    /// forwards or (shift+Tab) back. Whether the text changed.
+    fn complete(&mut self, forward: bool) -> bool {
         if let Some((cands, i)) = &mut self.completion {
-            *i = (*i + 1) % cands.len();
+            let n = cands.len();
+            *i = match (*i, forward) {
+                (usize::MAX, true) => 0,
+                (usize::MAX, false) => n - 1,
+                (i, true) => (i + 1) % n,
+                (i, false) => (i + n - 1) % n,
+            };
             self.edit = with_slash(&cands[*i]);
-            return;
+            return true;
         }
         let typed = expand_home(&self.edit).display().to_string();
         let cands = complete_path(&typed);
         match complete(&typed, &cands) {
-            Some(t) => self.edit = t,
-            None if cands.len() > 1 => {
-                self.edit = with_slash(&cands[0]);
-                self.completion = Some((cands, 0));
+            Some(t) => {
+                // A shared prefix still leaves a choice: list it already.
+                if cands.len() > 1 {
+                    self.completion = Some((cands, usize::MAX));
+                }
+                self.edit = t;
             }
-            None => {}
+            None if cands.len() > 1 => {
+                let i = if forward { 0 } else { cands.len() - 1 };
+                self.edit = with_slash(&cands[i]);
+                self.completion = Some((cands, i));
+            }
+            None => return false,
         }
+        true
+    }
+
+    /// The matches being cycled, by name, in a list hung under `field`
+    /// (usize::MAX lights none: the shared prefix is in the field). The
+    /// folder clicked, if one was.
+    fn matches_popup(&mut self, ui: &Ui, field: egui::Rect) -> Option<PathBuf> {
+        const MAX_ROWS: usize = 14;
+        let (cands, lit) = self.completion.as_ref()?;
+        // Keep the lit one in view in a long list.
+        let first = if *lit == usize::MAX { 0 } else { lit.saturating_sub(MAX_ROWS - 1) };
+        let mut go = None;
+        let shown = egui::Area::new(ui.id().with("imfram.pathbar.matches"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field.left_bottom() + egui::vec2(0.0, 2.0))
+            .interactable(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(field.width().min(320.0));
+                    if first > 0 {
+                        ui.weak(format!("… {first} more"));
+                    }
+                    for (n, c) in cands.iter().enumerate().skip(first).take(MAX_ROWS) {
+                        let name = Path::new(c).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| c.clone());
+                        let text = egui::RichText::new(format!("{name}{}", std::path::MAIN_SEPARATOR)).monospace();
+                        if ui.selectable_label(n == *lit, text).clicked() {
+                            go = Some(PathBuf::from(c));
+                        }
+                    }
+                    let rest = cands.len().saturating_sub(first + MAX_ROWS);
+                    if rest > 0 {
+                        ui.weak(format!("… {rest} more"));
+                    }
+                    ui.weak("Tab / shift+Tab cycles · Enter goes");
+                });
+            });
+        self.matches_rect = Some(shown.response.rect);
+        go
     }
 }
 
@@ -511,5 +587,82 @@ mod tests {
         let names: Vec<String> = list_dirs(&d).into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["shot2", "shot10"]);
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// The field driven as a hand would, in a headless egui: Tab after typing.
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    fn key(k: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+        [true, false].map(|pressed| egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers }).to_vec()
+    }
+
+    fn click(at: egui::Pos2) -> Vec<Vec<egui::Event>> {
+        let b = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![vec![egui::Event::PointerMoved(at)], vec![b(true)], vec![b(false)], vec![]]
+    }
+
+    #[test]
+    fn tab_completes_where_the_hand_carries_on_lists_and_cycles() {
+        let d = std::env::temp_dir().join(format!("imfram-nav-field-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for n in ["renders", "reports", "plates"] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+        }
+        let base = d.display().to_string();
+        let sep = std::path::MAIN_SEPARATOR;
+        let ctx = egui::Context::default();
+        let mut bar = PathBar::new();
+        let mut went = None;
+        let mut run = |bar: &mut PathBar, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show_inside(ui, |ui| {
+                    if let Some(g) = bar.show(ui, &d, None).go {
+                        went = Some(g);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        };
+        run(&mut bar, vec![]);
+        for e in click(egui::pos2(400.0, 18.0)) {
+            run(&mut bar, e);
+        }
+        let field = ctx.memory(|m| m.focused()).expect("a click focuses the field");
+        let type_in = |bar: &mut PathBar, run: &mut dyn FnMut(&mut PathBar, Vec<egui::Event>), s: String| {
+            bar.edit = s;
+            run(bar, vec![]);
+            run(bar, key(Key::End, Modifiers::NONE));
+        };
+
+        type_in(&mut bar, &mut run, format!("{base}/p"));
+        run(&mut bar, key(Key::Tab, Modifiers::NONE));
+        assert_eq!(bar.edit, format!("{base}/plates{sep}"), "one match completes, with a separator");
+        run(&mut bar, vec![egui::Event::Text("x".into())]);
+        assert_eq!(bar.edit, format!("{base}/plates{sep}x"), "typing carries on from the END of the completion");
+
+        type_in(&mut bar, &mut run, format!("{base}/r"));
+        run(&mut bar, key(Key::Tab, Modifiers::NONE));
+        assert_eq!(bar.edit, format!("{base}/re"), "several complete to what they share");
+        assert!(bar.matches_rect.is_some(), "and are listed under the field");
+        run(&mut bar, key(Key::Tab, Modifiers::NONE));
+        assert_eq!(bar.edit, format!("{base}{sep}renders{sep}"), "Tab again cycles");
+        run(&mut bar, key(Key::Tab, Modifiers::NONE));
+        assert_eq!(bar.edit, format!("{base}{sep}reports{sep}"));
+        run(&mut bar, key(Key::Tab, Modifiers::SHIFT));
+        assert_eq!(bar.edit, format!("{base}{sep}renders{sep}"), "shift+Tab goes back");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(field), "Tab never moved the focus");
+
+        // A click on a listed match goes there.
+        let list = bar.matches_rect.unwrap();
+        let second = egui::pos2(list.left() + 20.0, list.top() + 6.0 + 21.0 + 9.0);
+        for e in click(second) {
+            run(&mut bar, e);
+        }
+        assert_eq!(went, Some(d.join("reports")), "the clicked match is the folder gone to");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
