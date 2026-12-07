@@ -36,6 +36,14 @@ impl EguiLayer {
     }
 
     pub fn on_event(&mut self, window: &Window, event: &WindowEvent) -> egui_winit::EventResponse {
+        // A modifier let go in another app (cmd+Tab away) never sends its
+        // key-up here, and egui-winit keeps it held: a middle-drag then
+        // reads as cmd+middle (zoom, not pan) until that key is pressed
+        // again. Focus going or coming back lets go of them all; a key
+        // still held is reported on its next change.
+        if matches!(event, WindowEvent::Focused(_)) {
+            let _ = self.state.on_window_event(window, &WindowEvent::ModifiersChanged(Default::default()));
+        }
         self.state.on_window_event(window, event)
     }
 
